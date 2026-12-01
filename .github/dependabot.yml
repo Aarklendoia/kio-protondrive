@@ -27,6 +27,13 @@ updates:
         patterns:
           - "cxx"
           - "cxx-build"
+      # notify-debouncer-full re-exports the notify it depends on: bumped
+      # one at a time, daemon ends up with two incompatible notify::Error
+      # types and fails to compile (#242/#243).
+      notify:
+        patterns:
+          - "notify"
+          - "notify-debouncer-full"
 
   # GitHub Actions
   - package-ecosystem: "github-actions"

@@ -10,8 +10,8 @@ description = "Background daemon that pins/unpins and syncs local copies of Prot
 
 [dependencies]
 protondrive-core = { path = "../core" }
-notify = "8"
-notify-debouncer-full = "0.7"
+notify = "9"
+notify-debouncer-full = "0.8"
 toml = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
