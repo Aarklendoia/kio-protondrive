@@ -104,6 +104,54 @@ pub(crate) fn is_transient_lock_contention(out: &CommandOutput) -> bool {
             || out.stderr.contains("SQLITE_BUSY"))
 }
 
+/// The CLI guards its event-polling state with a lock file holding
+/// `{"pid":N}`. If a CLI run dies between creating it and writing that JSON
+/// (seen live: an empty file left behind), every later run aborts at startup
+/// with `SyntaxError: JSON Parse error` thrown from `src/events/lock.ts`
+/// instead of treating the lock as stale — so nothing works until the file
+/// is removed by hand.
+pub(crate) fn is_corrupt_events_lock_error(out: &CommandOutput) -> bool {
+    let mentions = |needle: &str| out.stdout.contains(needle) || out.stderr.contains(needle);
+    !out.success
+        && mentions("events/lock")
+        && (mentions("JSON Parse error") || mentions("SyntaxError"))
+}
+
+/// `$XDG_DATA_HOME/proton-drive-cli/events.lock` (falls back to
+/// `~/.local/share`), where the CLI keeps the lock described above.
+fn events_lock_path() -> Option<PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+        })?;
+    Some(data_home.join("proton-drive-cli/events.lock"))
+}
+
+/// A lock file younger than this may just be mid-write by a live CLI run
+/// (it creates the file, then writes the JSON), so it is left alone.
+const EVENTS_LOCK_WRITE_GRACE: Duration = Duration::from_secs(10);
+
+/// Removes the events lock at `path` if it doesn't hold valid JSON and is
+/// older than [`EVENTS_LOCK_WRITE_GRACE`]. Returns whether it was removed.
+/// A lock with valid JSON is never touched: that's the CLI's own business,
+/// including deciding whether its pid is still alive.
+fn remove_corrupt_events_lock(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read(path) else {
+        return false;
+    };
+    if serde_json::from_slice::<serde_json::Value>(&raw).is_ok() {
+        return false;
+    }
+    let old_enough = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= EVENTS_LOCK_WRITE_GRACE);
+    old_enough && std::fs::remove_file(path).is_ok()
+}
+
 /// Where `kio-protondrive-wizard` installs the CLI, relative to `$HOME`.
 pub const USER_INSTALL_PATH: &str = ".local/bin/proton-drive";
 
@@ -187,6 +235,13 @@ impl CommandRunner for RealCommandRunner {
                 break;
             }
             thread::sleep(LOCK_CONTENTION_RETRY_DELAY * attempt);
+            out = self.run_once(args, timeout)?;
+        }
+        // The CLI aborts at startup on a corrupt lock, before touching
+        // Drive, so retrying once after clearing it is safe.
+        if is_corrupt_events_lock_error(&out)
+            && events_lock_path().is_some_and(|path| remove_corrupt_events_lock(&path))
+        {
             out = self.run_once(args, timeout)?;
         }
         Ok(out)
@@ -860,6 +915,66 @@ mod tests {
             success: true,
         };
         assert!(!is_transient_lock_contention(&succeeded_but_mentions_it));
+    }
+
+    #[test]
+    fn is_corrupt_events_lock_error_matches_the_cli_lock_parse_crash() {
+        let crashed = CommandOutput {
+            stdout: "SyntaxError: JSON Parse error: Unexpected EOF\n      at HY (src/events/lock.ts:24:29)"
+                .to_string(),
+            stderr: String::new(),
+            success: false,
+        };
+        assert!(is_corrupt_events_lock_error(&crashed));
+
+        let other_parse_error = CommandOutput {
+            stdout: "SyntaxError: JSON Parse error: Unexpected EOF\n at src/events/storage.ts"
+                .to_string(),
+            stderr: String::new(),
+            success: false,
+        };
+        assert!(!is_corrupt_events_lock_error(&other_parse_error));
+
+        let succeeded = CommandOutput {
+            success: true,
+            ..crashed
+        };
+        assert!(!is_corrupt_events_lock_error(&succeeded));
+    }
+
+    fn lock_file(dir: &Path, contents: &str, age: Duration) -> PathBuf {
+        let path = dir.join("events.lock");
+        std::fs::write(&path, contents).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn remove_corrupt_events_lock_removes_an_old_empty_or_truncated_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        for contents in ["", "{\"pid\":3"] {
+            let path = lock_file(dir.path(), contents, Duration::from_secs(60));
+            assert!(remove_corrupt_events_lock(&path), "{contents:?}");
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn remove_corrupt_events_lock_keeps_a_valid_or_freshly_written_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = lock_file(dir.path(), "{\"pid\":315821}", Duration::from_secs(60));
+        assert!(!remove_corrupt_events_lock(&valid));
+        assert!(valid.exists());
+
+        let fresh = lock_file(dir.path(), "", Duration::ZERO);
+        assert!(!remove_corrupt_events_lock(&fresh));
+        assert!(fresh.exists());
+
+        assert!(!remove_corrupt_events_lock(
+            &dir.path().join("missing.lock")
+        ));
     }
 
     /// Records the args it was called with and returns a pre-set response —
