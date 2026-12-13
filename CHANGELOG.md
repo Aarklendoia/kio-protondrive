@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.3](https://github.com/Aarklendoia/kio-protondrive/compare/v0.15.2...v0.15.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cli:** recover from a corrupt proton-drive events.lock ([#246](https://github.com/Aarklendoia/kio-protondrive/issues/246)) ([5ae1902](https://github.com/Aarklendoia/kio-protondrive/commit/5ae1902d2dd6def4663f4469c17d7d9e5f101a0e))
+
 ## [0.15.2](https://github.com/Aarklendoia/kio-protondrive/compare/v0.15.1...v0.15.2) (2026-11-24)
 
 
